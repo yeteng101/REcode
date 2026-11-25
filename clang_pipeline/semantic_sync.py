@@ -7,6 +7,7 @@ are exported as gaps, and prevent negative concurrency/protection proofs.
 from __future__ import annotations
 
 import copy
+import os
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ ALLOCATION_APIS = {"malloc", "calloc", "realloc", "free"}
 WRAPPERS = {"ImplicitCastExpr", "CStyleCastExpr", "ParenExpr", "ExprWithCleanups", "ConstantExpr", "FullExpr"}
 NONZERO = ("nonzero",)
 MAX_AUTOMATIC_LIBRARY_ENTRIES = 64
+PARTIAL_SEMANTIC_AST_BYTES = 256 * 1024 * 1024
 LIBRARY_EXCLUDED_ATTRS = {"AliasAttr", "IFuncAttr", "WeakAttr", "WeakRefAttr", "ConstructorAttr", "DestructorAttr", "DLLImportAttr"}
 
 
@@ -805,18 +807,46 @@ def _unit_source_path(unit, root: Path) -> Path:
     return path.resolve()
 
 
-def load_semantic_asts(workspace: str | Path, source_root: str | Path):
+def load_semantic_asts(workspace: str | Path, source_root: str | Path, *, entry_symbols=None):
     workspace, root = Path(workspace), Path(source_root)
     units = read_json(workspace / "compile_commands.json")
     manifest_path = workspace / "01-index/ast/manifest.json"
     manifest = read_json(manifest_path) if manifest_path.exists() else {}
-    paths = {file: workspace / "01-index/ast" / (stem + ".ast.json") for stem, file in manifest.items()}
-    asts, bindings, errors = [], [], []
-    for unit in units:
+    paths = {}
+    for stem, file in manifest.items():
+        path = Path(file)
+        if path.is_absolute():
+            try:
+                file = path.resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                continue
+        paths[str(file)] = workspace / "01-index/ast" / (stem + ".ast.json")
+    # Partial runs use a bounded AST working set: JSON trees can occupy many
+    # times their disk size. Omitted units become explicit gaps.
+    budget = PARTIAL_SEMANTIC_AST_BYTES if os.environ.get("CRA_ALLOW_PARTIAL_TRANSLATION_UNITS") == "1" else None
+    ordered_units = units
+    if budget is not None:
+        request_path, index_path = workspace / "request.json", workspace / "01-index/symbols.json"
+        entries = set(entry_symbols) if entry_symbols is not None else (
+            set(read_json(request_path).get("entry_symbols", [])) if request_path.exists() else set())
+        index = read_json(index_path) if index_path.exists() else {}
+        priority = {str(item.get("file")) for item in index.get("symbols", []) if item.get("name") in entries}
+        ordered_units = sorted(units, key=lambda unit: str(unit.get("file")) not in priority)
+    asts, bindings, errors, loaded_bytes = [], [], [], 0
+    for unit in ordered_units:
         filename = str(unit["file"])
         try:
             relative = _unit_source_path(unit, root).relative_to(root.resolve()).as_posix()
             cached = paths.get(relative)
+            if budget is not None:
+                if cached is None or not cached.exists():
+                    errors.append((filename, "ast_unavailable_in_partial_index"))
+                    continue
+                size = cached.stat().st_size
+                if loaded_bytes + size > budget:
+                    errors.append((filename, "semantic_ast_budget_exceeded"))
+                    continue
+                loaded_bytes += size
             ast = read_json(cached) if cached and cached.exists() else None
             # Compact libclang ASTs omit storage classes and some operators.
             if ast is None or not str(ast.get("id", "")).startswith("0x"):
@@ -826,6 +856,11 @@ def load_semantic_asts(workspace: str | Path, source_root: str | Path):
                 "arguments_sha256": stable_digest(unit.get("arguments", unit.get("command", "")))})
         except Exception as exc:
             errors.append((filename, type(exc).__name__))
+    macro_path = workspace / "02-macro/macros.json"
+    if macro_path.exists():
+        for warning in read_json(macro_path).get("warnings", []):
+            if isinstance(warning, str) and warning.startswith("macro_source_unreadable:"):
+                errors.append((warning.removeprefix("macro_source_unreadable:"), "macro_source_unreadable"))
     return units, asts, bindings, errors
 
 

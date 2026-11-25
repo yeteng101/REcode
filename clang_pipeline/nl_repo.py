@@ -26,19 +26,32 @@ def _is_repository(path: Path) -> bool:
     return False
 
 
+def _looks_like_path(raw: str) -> bool:
+    """Accept POSIX paths and Windows drive/UNC paths in natural-language input."""
+    if not raw:
+        return False
+    if raw.startswith(("/", "~", "./", "../")):
+        return True
+    if re.match(r"^[A-Za-z]:[\\/]", raw):
+        return True
+    if raw.startswith("\\\\"):
+        return True
+    return False
+
+
 def _raw_path_candidates(question: str, cwd: Path) -> list[Path]:
     candidates: list[Path] = []
     quoted = re.findall(r'"([^"]+)"|\'([^\']+)\'', question)
     for left, right in quoted:
         raw = left or right
-        if raw and (raw.startswith(("/", "~", "./", "../"))):
+        if _looks_like_path(raw):
             candidates.append(Path(raw))
     for match in re.finditer(
-        r"(?<![\w])((?:/|~|\./|\.\./)[^\s，。；、,;:：)）}\]]+)",
+        r"(?<![\w])((?:[A-Za-z]:[\\/]|\\\\|/|~|\./|\.\./)[^\s，。；、,;:：)）}\]]+)",
         question,
     ):
         raw = match.group(1).rstrip("\"'")
-        if raw:
+        if raw and _looks_like_path(raw):
             candidates.append(Path(raw))
     result: list[Path] = []
     for candidate in candidates:

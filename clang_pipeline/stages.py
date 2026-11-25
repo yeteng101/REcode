@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from .clang_ast import (
+    ClangPipelineError,
     evidence_id,
     has_body,
     is_fptr_qual_type,
@@ -69,16 +71,14 @@ def _symbols(workspace: Path) -> list[dict[str, Any]]:
     return read_json(workspace / "01-index" / "symbols.json")["symbols"]
 
 
-def _asts(workspace: Path) -> list[dict[str, Any]]:
+def _asts(workspace: Path) -> Iterator[dict[str, Any]]:
     ast_dir = workspace / "01-index" / "ast"
     manifest = read_json(ast_dir / "manifest.json")
-    return [
-        {
+    for path in sorted(ast_dir.glob("*.ast.json")):
+        yield {
             "file": manifest.get(path.name[: -len(".ast.json")], ""),
             "ast": read_json(path),
         }
-        for path in sorted(ast_dir.glob("*.ast.json"))
-    ]
 
 
 def _function_index(symbols: list[dict[str, Any]]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
@@ -133,11 +133,18 @@ def stage01_index(workspace: Path) -> dict[str, Any]:
     merged: dict[str, dict[str, Any]] = {}
     compile_units: list[dict[str, Any]] = []
     manifest: dict[str, str] = {}
+    failed_units: list[dict[str, str]] = []
     for unit in units:
-        if unit.get("file", "").endswith(".c") and extract_compact_ast is not None:
-            ast = extract_compact_ast(unit, source_root)
-        else:
-            ast = run_clang_ast(unit, root)
+        try:
+            if unit.get("file", "").endswith(".c") and extract_compact_ast is not None:
+                ast = extract_compact_ast(unit, source_root)
+            else:
+                ast = run_clang_ast(unit, root)
+        except ClangPipelineError as exc:
+            if os.environ.get("CRA_ALLOW_PARTIAL_TRANSLATION_UNITS") != "1":
+                raise
+            failed_units.append({"file": relpath(root, unit["file"]), "reason": str(exc)})
+            continue
         stem = re.sub(r"[^A-Za-z0-9_.-]", "_", relpath(root, unit["file"]))
         write_json(ast_dir / f"{stem}.ast.json", ast)
         manifest[stem] = relpath(root, unit["file"])
@@ -155,6 +162,8 @@ def stage01_index(workspace: Path) -> dict[str, Any]:
             }
         )
 
+    if failed_units and not compile_units:
+        raise ClangPipelineError("No translation units could be analyzed")
     write_json(ast_dir / "manifest.json", manifest)
     symbols = []
     for symbol in merged.values():
@@ -166,11 +175,12 @@ def stage01_index(workspace: Path) -> dict[str, Any]:
         "schema_version": "1.0",
         "run_id": request["run_id"],
         "stage": "01-index",
-        "status": "succeeded",
+        "status": "partial" if failed_units else "succeeded",
         "generated_at": utc_now(),
         "compile_units": compile_units,
         "symbols": symbols,
-        "warnings": [],
+        "warnings": ["translation_unit_failed:" + item["file"] for item in failed_units],
+        "failed_translation_units": failed_units,
     }
     write_json(workspace / "01-index" / "symbols.json", result)
     return result
@@ -299,16 +309,25 @@ def stage02_macro(workspace: Path) -> dict[str, Any]:
     source_root = _source_dir(workspace)
     units = _load_compile_units(workspace)
     profile = request.get("build_profile", "default")
-    files = _source_files(source_root)
-    file_entries = [
-        (relpath(root, str(path)), path.read_text(encoding="utf-8").splitlines())
-        for path in files
-    ]
-    source_text = "\n".join(line for _, lines in file_entries for line in lines)
-
+    files = []
+    file_entries = []
+    unreadable = []
+    for path in _source_files(source_root):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except UnicodeDecodeError:
+            if os.environ.get("CRA_ALLOW_PARTIAL_TRANSLATION_UNITS") != "1":
+                raise
+            unreadable.append(relpath(root, str(path)))
+            continue
+        files.append(path)
+        file_entries.append((relpath(root, str(path)), lines))
     defined_names: set[str] = set()
     active_definitions: dict[str, tuple[list[str], str]] = {}
+    failed_units = {item["file"] for item in read_json(workspace / "01-index" / "symbols.json").get("failed_translation_units", [])}
     for unit in units:
+        if relpath(root, unit.get("file", "")) in failed_units:
+            continue
         if unit.get("file", "").endswith((".h", ".hpp")):
             continue
         for line in run_preprocessor_macros(unit, root):
@@ -325,17 +344,14 @@ def stage02_macro(workspace: Path) -> dict[str, Any]:
                 ] if match.group(2) else []
                 active_definitions[name] = (params, match.group(3).strip())
 
+    definitions, call_sites_by_name = _index_macro_occurrences(file_entries, defined_names)
     expansions: list[dict[str, Any]] = []
-    for name in sorted(name for name in defined_names if name in source_text):
-        definition = _find_macro_definition(root, file_entries, name)
-        if definition is None:
-            continue
+    for name in sorted(definitions):
+        definition = definitions[name]
         file, line, params, body = definition
         active_params, active_body = active_definitions.get(name, (params, body))
         function_like = bool(params)
-        call_sites = _macro_call_sites(
-            root, file_entries, name, function_like, file, line
-        )
+        call_sites = call_sites_by_name.get(name, [])
         expansions.append(
             {
                 "id": f"macro:{name}",
@@ -355,14 +371,51 @@ def stage02_macro(workspace: Path) -> dict[str, Any]:
         "schema_version": "1.0",
         "run_id": request["run_id"],
         "stage": "02-macro",
-        "status": "succeeded",
+        "status": "partial" if failed_units or unreadable else "succeeded",
         "generated_at": utc_now(),
         "expansions": expansions,
         "conditional_regions": conditional_regions,
-        "warnings": [],
+        "warnings": (["translation_unit_failed:" + name for name in sorted(failed_units)] +
+                     ["macro_source_unreadable:" + name for name in unreadable]),
     }
     write_json(workspace / "02-macro" / "macros.json", result)
     return result
+
+
+def _index_macro_occurrences(file_entries, defined_names):
+    """Index definitions and sites in two source passes instead of one per macro."""
+    definitions = {}
+    pattern = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)\b(.*)$")
+    for file, lines in file_entries:
+        for line_no, raw in enumerate(lines, start=1):
+            match = pattern.match(raw)
+            if not match or match.group(1) not in defined_names or match.group(1) in definitions:
+                continue
+            name, rest = match.group(1), match.group(2).strip()
+            params = []
+            if rest.startswith("("):
+                close = rest.find(")")
+                if close != -1:
+                    params = [part.strip() for part in rest[1:close].split(",") if part.strip()]
+                    rest = rest[close + 1:].strip()
+            definitions[name] = (file, line_no, params, rest)
+    sites = defaultdict(list)
+    tokens = re.compile(r"\b[A-Za-z_]\w*\b")
+    for file, lines in file_entries:
+        for line_no, raw in enumerate(lines, start=1):
+            seen = set()
+            for match in tokens.finditer(raw):
+                name = match.group()
+                if name in seen or name not in definitions:
+                    continue
+                definition_file, definition_line, params, _ = definitions[name]
+                if file == definition_file and line_no == definition_line:
+                    continue
+                if params and not re.match(r"\s*\(", raw[match.end():]):
+                    continue
+                seen.add(name)
+                sites[name].append({"file": file, "line": line_no, "snippet": raw.strip()})
+    return definitions, sites
 
 
 def _find_macro_definition(
@@ -929,17 +982,15 @@ def stage04_fptr(workspace: Path) -> dict[str, Any]:
     symbols = _symbols(workspace)
     by_name, by_id = _function_index(symbols)
     graph = read_json(workspace / "03-callgraph" / "callgraph.json")
-    asts = _asts(workspace)
-
     params_by_id: dict[str, dict[str, int]] = {}
-    for entry in asts:
+    for entry in _asts(workspace):
         params_by_id.update(_collect_function_params(entry["ast"]))
 
     direct_assignments: dict[str, list[dict[str, Any]]] = defaultdict(list)
     param_flows: dict[str, dict[int, str]] = defaultdict(dict)
     call_flows: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
-    for entry in asts:
+    for entry in _asts(workspace):
         ast = entry["ast"]
         unit_file = entry["file"]
         field_ids = _collect_fptr_field_ids(ast)
@@ -953,7 +1004,7 @@ def stage04_fptr(workspace: Path) -> dict[str, Any]:
             direct_assignments,
             param_flows,
         )
-    for entry in asts:
+    for entry in _asts(workspace):
         ast = entry["ast"]
         unit_file = entry["file"]
         _collect_fptr_call_flows(
@@ -983,6 +1034,7 @@ def stage04_fptr(workspace: Path) -> dict[str, Any]:
         items = candidates_by_field.get(field_key, [])
         unique: dict[str, dict[str, Any]] = {}
         assignment_sites: list[dict[str, Any]] = []
+        candidate_evidence: set[str] = set()
         for item in items:
             unique.setdefault(item["name"], item)
             if item["location"] not in assignment_sites:
@@ -990,6 +1042,7 @@ def stage04_fptr(workspace: Path) -> dict[str, Any]:
             ev_id = evidence_id(
                 "assignment", item["location"]["file"], item["location"]["line"], item["name"]
             )
+            candidate_evidence.add(ev_id)
             if ev_id not in evidence:
                 evidence[ev_id] = {
                     "id": ev_id,
@@ -1036,7 +1089,7 @@ def stage04_fptr(workspace: Path) -> dict[str, Any]:
                 "candidate_targets": candidate_targets,
                 "resolved": resolved,
                 "confidence": confidence,
-                "evidence_ids": list(evidence),
+                "evidence_ids": sorted(candidate_evidence),
             }
         )
         if not candidate_targets:
@@ -1229,23 +1282,20 @@ def stage05_async(workspace: Path) -> dict[str, Any]:
     event_node = _find_event_source_node(nodes)
     chains: list[dict[str, Any]] = []
     evidence: dict[str, dict[str, Any]] = {}
+    indirect_edges = {}
+    for item in graph["edges"]:
+        if item["kind"] == "indirect_call":
+            site = item["call_site"]
+            indirect_edges.setdefault((site.get("file"), site.get("line")), item)
     for candidate in fptr["candidates"]:
         call_site = candidate["call_site"]
-        edge = next(
-            (
-                item
-                for item in graph["edges"]
-                if item["kind"] == "indirect_call"
-                and item["call_site"].get("file") == call_site.get("file")
-                and item["call_site"].get("line") == call_site.get("line")
-            ),
-            None,
-        )
+        edge = indirect_edges.get((call_site.get("file"), call_site.get("line")))
         if edge is None:
             continue
         source_node = nodes.get(edge["source"])
         source_name = source_node["name"] if source_node else edge["source"]
         registration = _registration_site(candidate["assignment_sites"])
+        chain_evidence = set(candidate["evidence_ids"])
         if registration:
             reg_ev_id = evidence_id(
                 "registration", registration["file"], registration["line"], source_name
@@ -1258,6 +1308,7 @@ def stage05_async(workspace: Path) -> dict[str, Any]:
                     "role": "supports",
                     "build_profile": request.get("build_profile", "default"),
                 }
+            chain_evidence.add(reg_ev_id)
 
         event_location = {
             "file": event_node["file"],
@@ -1275,6 +1326,7 @@ def stage05_async(workspace: Path) -> dict[str, Any]:
                 "role": "context",
                 "build_profile": request.get("build_profile", "default"),
             }
+        chain_evidence.add(event_ev_id)
 
         callbacks = []
         for target in candidate["candidate_targets"]:
@@ -1305,7 +1357,7 @@ def stage05_async(workspace: Path) -> dict[str, Any]:
                 "callbacks": callbacks,
                 "loop_back": True,
                 "confidence": candidate["confidence"],
-                "evidence_ids": sorted(set(candidate["evidence_ids"]) | set(evidence)),
+                "evidence_ids": sorted(chain_evidence),
             }
         )
 
@@ -1353,6 +1405,12 @@ def stage06_verify(workspace: Path) -> dict[str, Any]:
     macro_definitions = {
         str(item.get("name")): item for item in macros.get("expansions", [])
     }
+    candidates_by_site = {}
+    for item in fptr["candidates"]:
+        site = item["call_site"]
+        candidates_by_site.setdefault((item["field"], site.get("file"), site.get("line")), item)
+    node_names = {node["name"] for node in graph["nodes"]}
+    macro_confirmation_cache = {}
     confirmed = 0
     for edge in graph["edges"]:
         edge_id = edge["id"]
@@ -1374,14 +1432,13 @@ def stage06_verify(workspace: Path) -> dict[str, Any]:
         if edge["kind"] == "direct_call":
             target_name = nodes[edge["target"]]["name"]
             condition = str(edge.get("condition") or "")
-            macro_confirmed = any(
-                name in condition
-                and (
-                    target_name in str(expansion.get("definition") or "")
-                    or target_name in str(expansion.get("expanded_text") or "")
-                )
-                for name, expansion in macro_definitions.items()
-            )
+            macro_key = (condition, target_name)
+            if macro_key not in macro_confirmation_cache:
+                macro_confirmation_cache[macro_key] = bool(condition) and any(
+                    name in condition and (target_name in str(expansion.get("definition") or "")
+                                           or target_name in str(expansion.get("expanded_text") or ""))
+                    for name, expansion in macro_definitions.items())
+            macro_confirmed = macro_confirmation_cache[macro_key]
             if target_name not in snippet and not macro_confirmed:
                 ok = False
                 checks.append(_check(f"{edge_id}: 直接调用目标与源码一致", "refuted", "source_recheck", edge["evidence_ids"], 0.0))
@@ -1391,16 +1448,8 @@ def stage06_verify(workspace: Path) -> dict[str, Any]:
                 checks.append(_check(f"{edge_id}: 直接调用目标与源码一致", "confirmed", method, edge["evidence_ids"], 1.0))
         elif edge["kind"] == "indirect_call":
             field_key = edge["target"].removeprefix("cb:")
-            candidate = next(
-                (
-                    item
-                    for item in fptr["candidates"]
-                    if item["field"] == field_key
-                    and item["call_site"].get("file") == edge["call_site"].get("file")
-                    and item["call_site"].get("line") == edge["call_site"].get("line")
-                ),
-                None,
-            )
+            candidate = candidates_by_site.get((field_key, edge["call_site"].get("file"),
+                                                edge["call_site"].get("line")))
             if candidate and candidate["candidate_targets"]:
                 confirmed += 1
                 checks.append(
@@ -1420,7 +1469,7 @@ def stage06_verify(workspace: Path) -> dict[str, Any]:
         missing_callbacks = [
             callback["name"]
             for callback in chain["callbacks"]
-            if not any(node["name"] == callback["name"] for node in graph["nodes"])
+            if callback["name"] not in node_names
         ]
         if missing_callbacks:
             checks.append(
@@ -1536,7 +1585,17 @@ def stage07_report(workspace: Path) -> dict[str, Any]:
         ),
         encoding="utf-8",
     )
-    visualization_path = write_visualization(workspace, final_graph)
+    if os.environ.get("CRA_SKIP_VISUALIZATION") == "1":
+        # Large-repository CI and benchmark runs do not consume the HTML
+        # dashboard; rendering tens of thousands of edges dominates runtime.
+        visualization_path = report_dir / "visualization.html"
+        visualization_path.write_text(
+            "<!doctype html><meta charset=\"utf-8\"><title>analysis</title>"
+            "<p>visualization skipped by CRA_SKIP_VISUALIZATION</p>\n",
+            encoding="utf-8",
+        )
+    else:
+        visualization_path = write_visualization(workspace, final_graph)
     return {
         "status": "succeeded",
         "artifacts": [

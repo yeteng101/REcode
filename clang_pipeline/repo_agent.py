@@ -93,7 +93,12 @@ def checkout_repository(
     target.mkdir(parents=True, exist_ok=False)
 
     if parsed.scheme in {"", "file"}:
-        source = Path(unquote(parsed.path or repository_url)).expanduser().resolve()
+        raw_path = unquote(parsed.path or repository_url)
+        # pathlib on Windows keeps the leading slash of a file:///D:/... URI,
+        # which turns the drive into a relative directory name. Strip it.
+        if os.name == "nt" and re.match(r"^/[A-Za-z]:", raw_path):
+            raw_path = raw_path[1:]
+        source = Path(raw_path).expanduser().resolve()
         if not source.exists():
             raise RepositoryNotFoundError(
                 f"仓库路径不存在: {source}",
@@ -145,23 +150,124 @@ def checkout_repository(
     return target, resolved_commit, repository_label(repository_url)
 
 
+_EXCLUDED_INCLUDE_PARTS = {"test", "tests", "testing", "example", "examples", "benchmark", "benchmarks"}
+
+
+def _generic_include_dirs(repo: Path) -> list[Path]:
+    """Collect plausible header roots for repositories without a build database.
+
+    Generic single-command builds otherwise cannot even parse a changed file
+    that includes a header from ``src/`` or a vendored ``deps/*/include``.
+    Excluding test/example trees keeps the option list bounded and avoids
+    test-only headers shadowing production ones.
+    """
+    candidates: set[Path] = {repo}
+    for name in ("src", "include", "inc"):
+        path = repo / name
+        if path.is_dir():
+            candidates.add(path)
+    for pattern in ("deps/*/src", "deps/*/include", "deps/*/include/*", "third_party/*/include",
+                    "third_party/*/src", "vendor/*/include", "vendor/*/src"):
+        for path in repo.glob(pattern):
+            if path.is_dir():
+                candidates.add(path)
+    for path in repo.rglob("*.h"):
+        try:
+            parts = path.relative_to(repo).parts[:-1]
+        except ValueError:
+            continue
+        if len(parts) > 4 or _EXCLUDED_INCLUDE_PARTS.intersection(part.lower() for part in parts):
+            continue
+        candidates.add(path.parent)
+    return sorted(candidates, key=lambda item: (len(item.relative_to(repo).parts), str(item)))
+
+
+_VENDORED_SOURCE_PARTS = {"deps", "third_party", "third-party", "vendor", "external",
+                          "test", "tests", "testing", "example", "examples", "benchmark",
+                          "benchmarks", "fuzzing"}
+
+
+def generic_source_files(repo: Path) -> list[Path]:
+    """Prefer first-party sources; fall back to the whole tree for library repos."""
+    suffixes = (".c", ".cc", ".cpp", ".cxx")
+    all_sources = [path for path in repo.rglob("*") if path.suffix in suffixes]
+    first_party = []
+    for path in all_sources:
+        try:
+            parts = {part.lower() for part in path.relative_to(repo).parts[:-1]}
+        except ValueError:
+            continue
+        if not parts.intersection(_VENDORED_SOURCE_PARTS):
+            first_party.append(path)
+    return sorted(first_party or all_sources)
+
+
 def generic_compile_commands(repo: Path) -> list[dict[str, Any]]:
     commands: list[dict[str, Any]] = []
-    suffixes = (".c", ".cc", ".cpp", ".cxx")
-    for path in sorted(repo.rglob("*")):
-        if path.suffix not in suffixes:
-            continue
+    include_dirs = _generic_include_dirs(repo)
+    for path in generic_source_files(repo):
         compiler = "clang++" if path.suffix != ".c" else "clang"
         standard = "-std=c11" if path.suffix == ".c" else "-std=c++17"
+        arguments = [compiler, standard, "-D_GNU_SOURCE", "-D_FILE_OFFSET_BITS=64",
+                     "-D_LARGEFILE_SOURCE", "-pthread"]
+        for directory in include_dirs:
+            arguments.extend(["-I", str(directory)])
+        if path.parent not in include_dirs:
+            arguments.extend(["-I", str(path.parent)])
+        arguments.append(str(path))
         commands.append(
             {
                 "directory": str(repo),
                 "file": str(path),
-                "arguments": [compiler, standard, "-I", str(repo), str(path)],
+                "arguments": arguments,
                 "compiler": compiler,
                 "defines": [],
             }
         )
+    return commands
+
+
+def trusted_compile_commands(repo: Path, database_path: Path, *, repository_url: str,
+                             commit: str, build_profile: str) -> list[dict[str, Any]]:
+    """Load a host-provided build capture for one immutable checkout in development mode."""
+    database = read_json(database_path)
+    if not isinstance(database, dict) or database.get("schema_version") != "recode-build-capture/1":
+        raise ValueError("invalid trusted compilation database")
+    if (database.get("repository_url") != repository_url or database.get("commit") != commit
+            or database.get("build_profile") != build_profile):
+        raise ValueError("trusted compilation database identity mismatch")
+    original_root = Path(database.get("source_root", ""))
+    entries = database.get("commands")
+    if not original_root.is_absolute() or not isinstance(entries, list) or not entries:
+        raise ValueError("trusted compilation database requires an absolute source root and commands")
+    root = repo.resolve()
+
+    def remap(value: str) -> str:
+        # Include paths can be joined to their option (e.g. -I/work/tree/inc).
+        for prefix in ("-isystem", "-iquote", "-idirafter", "-I"):
+            if value.startswith(prefix) and len(value) > len(prefix):
+                return prefix + remap(value[len(prefix):])
+        path = Path(value)
+        if not path.is_absolute():
+            return value
+        try:
+            return str(root / path.relative_to(original_root))
+        except ValueError:
+            return value
+
+    commands = []
+    for entry in entries:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("directory"), str)
+                or not isinstance(entry.get("file"), str) or not isinstance(entry.get("arguments"), list)
+                or not entry["arguments"] or any(not isinstance(arg, str) for arg in entry["arguments"])):
+            raise ValueError("invalid trusted compilation command")
+        directory = Path(remap(entry["directory"])).resolve()
+        source = Path(remap(entry["file"])).resolve()
+        if (not directory.is_relative_to(root) or not directory.is_dir()
+                or not source.is_relative_to(root) or not source.is_file()):
+            raise ValueError("trusted compilation command is outside the checkout")
+        arguments = [remap(arg) for arg in entry["arguments"]]
+        commands.append({"directory": str(directory), "file": str(source), "arguments": arguments})
     return commands
 
 
@@ -303,7 +409,16 @@ def build_compile_commands(
     cancel_token: CancellationToken | None = None,
     trace: ToolTraceRecorder | None = None,
     safe_mode: bool = False,
+    trusted_database: Path | None = None,
+    repository_url: str = "",
+    commit: str = "",
+    build_profile: str = "",
 ) -> list[dict[str, Any]]:
+    if trusted_database is not None:
+        if safe_mode:
+            raise ValueError("trusted compilation databases are unavailable in safe mode")
+        return trusted_compile_commands(repo, trusted_database, repository_url=repository_url,
+                                        commit=commit, build_profile=build_profile)
     if safe_mode:
         # Never trust repository-provided command lines, plugins or build files.
         return generic_compile_commands(repo)
@@ -401,20 +516,28 @@ def build_compile_commands(
 
 
 def _relativize_json_paths(value: Any, source_root: Path) -> Any:
+    from functools import lru_cache
+
     root = source_root.resolve()
-    if isinstance(value, dict):
-        return {
-            key: _relativize_json_paths(item, source_root)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_relativize_json_paths(item, source_root) for item in value]
-    if isinstance(value, str) and value:
+    cwd = Path.cwd().resolve()
+    cwd_inside_root = cwd.is_relative_to(root)
+
+    @lru_cache(maxsize=8192)
+    def first_component_exists(name: str) -> bool:
+        return os.path.lexists(cwd / name)
+
+    @lru_cache(maxsize=65536)
+    def transform_string(value: str) -> str:
         root_text = str(root)
         if root_text in value:
             value = value.replace(root_text + "/", "").replace(root_text, "")
         path = Path(value)
-        candidates = [path] if path.is_absolute() else [path, Path.cwd() / path]
+        # A relative path with a nonexistent first component cannot resolve
+        # into a checkout outside cwd, unless a later '..' escapes that path.
+        if (not path.is_absolute() and not cwd_inside_root and path.parts
+                and ".." not in path.parts and not first_component_exists(path.parts[0])):
+            return value
+        candidates = [path] if path.is_absolute() else [path, cwd / path]
         for candidate in candidates:
             try:
                 resolved = candidate.resolve()
@@ -422,7 +545,18 @@ def _relativize_json_paths(value: Any, source_root: Path) -> Any:
                 continue
             if resolved.is_relative_to(root):
                 return resolved.relative_to(root).as_posix()
-    return value
+        return value
+
+    def visit(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {key: visit(child) for key, child in item.items()}
+        if isinstance(item, list):
+            return [visit(child) for child in item]
+        if isinstance(item, str) and item:
+            return transform_string(item)
+        return item
+
+    return visit(value)
 
 
 def relativize_artifact_paths(output_dir: Path, source_root: Path) -> None:
@@ -703,6 +837,8 @@ def run_repo_analysis(
             profile = build_profile or "repository-auto"
             logs_dir = target_workspace / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
+            if safe_mode and os.environ.get("CRA_ALLOW_PARTIAL_TRANSLATION_UNITS") == "1":
+                raise ValueError("partial translation unit analysis is unavailable in safe mode")
             for index, value in enumerate(log_paths or []):
                 path = Path(value).expanduser().resolve()
                 if path.is_file():
@@ -714,6 +850,11 @@ def run_repo_analysis(
                 safe_mode=safe_mode,
                 cancel_token=cancel_token,
                 trace=trace,
+                trusted_database=Path(os.environ["CRA_TRUSTED_COMPILATION_DATABASE"])
+                    if os.environ.get("CRA_TRUSTED_COMPILATION_DATABASE") else None,
+                repository_url=identity_url,
+                commit=resolved_commit,
+                build_profile=profile,
             )
 
             outcome = run_pipeline(

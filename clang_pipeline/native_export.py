@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +59,10 @@ def run_native_export(
     if source_root and compile_commands:
         prepared = None
         try:
-            prepared = load_semantic_asts(workspace_path, source_root)
+            prepared = load_semantic_asts(
+                workspace_path, source_root,
+                entry_symbols=request.get("memory_entry_symbols") or request.get("entry_symbols") or (),
+            )
             semantic_sync = analyze_semantic_sync(
                 workspace_path, source_root, prepared=prepared, entry_symbols=request.get("entry_symbols") or (),
             )
@@ -67,6 +71,16 @@ def run_native_export(
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
             race_analysis["warnings"].append("semantic_sync_failed:" + type(exc).__name__ + ":" + str(exc))
         memory_entries = request.get("memory_entry_symbols", request.get("entry_symbols"))
+        if os.environ.get("CRA_SKIP_MEMORY_PATHS") == "1":
+            binding = {key: resource_flow["source"][key]
+                       for key in ("repository", "commit", "build_profile")}
+            binding["run_id"] = resource_flow["run_id"]
+            resource_flow["memory_path_proofs"] = {
+                "schema_version": "recode-memory-path/1", "basis": "clang-json-ast-paths",
+                "binding": binding, "traces": [], "tables": [], "null_writes": [],
+                "gaps": ["memory_paths_disabled_for_run"],
+            }
+            memory_entries = None
         if memory_entries and prepared is not None:
             try:
                 source = resource_flow["source"]
