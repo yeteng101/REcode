@@ -202,10 +202,19 @@ def generic_source_files(repo: Path) -> list[Path]:
     return sorted(first_party or all_sources)
 
 
-def generic_compile_commands(repo: Path) -> list[dict[str, Any]]:
+def generic_compile_commands(repo: Path, changed_files: list[str] | None = None) -> list[dict[str, Any]]:
     commands: list[dict[str, Any]] = []
     include_dirs = _generic_include_dirs(repo)
-    for path in generic_source_files(repo):
+    paths = generic_source_files(repo)
+    if changed_files:
+        wanted = {str(item).replace("\\", "/").lstrip("./") for item in changed_files if isinstance(item, str)}
+        selected = [path for path in paths if path.relative_to(repo).as_posix() in wanted]
+        if selected:
+            # Target-scoped analysis: parse the changed translation units first.
+            # Whole-repository call graphs are still available in the archive
+            # runs; this mode keeps a large PR inside the job timeout.
+            paths = selected
+    for path in paths:
         compiler = "clang++" if path.suffix != ".c" else "clang"
         standard = "-std=c11" if path.suffix == ".c" else "-std=c++17"
         arguments = [compiler, standard, "-D_GNU_SOURCE", "-D_FILE_OFFSET_BITS=64",
@@ -401,6 +410,25 @@ def _run_cmake_command(
             continue
 
 
+def filter_compile_units(commands: list[dict[str, Any]], repo: Path,
+                         changed_files: list[str] | None) -> list[dict[str, Any]]:
+    if not changed_files:
+        return commands
+    wanted = {str(item).replace("\\", "/").lstrip("./") for item in changed_files if isinstance(item, str)}
+    if not wanted:
+        return commands
+    selected = []
+    for unit in commands:
+        try:
+            relative = Path(str(unit.get("file", ""))).resolve().relative_to(repo.resolve()).as_posix()
+        except (OSError, ValueError):
+            selected.append(unit)
+            continue
+        if relative in wanted:
+            selected.append(unit)
+    return selected or commands
+
+
 def build_compile_commands(
     repo: Path,
     *,
@@ -413,7 +441,10 @@ def build_compile_commands(
     repository_url: str = "",
     commit: str = "",
     build_profile: str = "",
+    changed_files: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+    if changed_files and os.environ.get("CRA_TARGETED_ANALYSIS") == "1":
+        return generic_compile_commands(repo, changed_files)
     if trusted_database is not None:
         if safe_mode:
             raise ValueError("trusted compilation databases are unavailable in safe mode")
@@ -421,7 +452,7 @@ def build_compile_commands(
                                         commit=commit, build_profile=build_profile)
     if safe_mode:
         # Never trust repository-provided command lines, plugins or build files.
-        return generic_compile_commands(repo)
+        return generic_compile_commands(repo, changed_files)
 
     def write_log(text: str) -> None:
         if log_path is None:
@@ -441,7 +472,7 @@ def build_compile_commands(
             current_span.set_result({"compile_commands": str(existing) if existing else ""})
     if existing:
         write_log(f"using existing compile commands: {existing}")
-        return list(read_json(existing))
+        return filter_compile_units(list(read_json(existing)), repo, changed_files)
 
     cmake_failure_log = ""
     if configure and (repo / "CMakeLists.txt").exists():
@@ -487,7 +518,7 @@ def build_compile_commands(
             write_log("\n".join(
                 part for part in (completed.stdout, completed.stderr) if part
             ))
-            return list(read_json(build_dir / "compile_commands.json"))
+            return filter_compile_units(list(read_json(build_dir / "compile_commands.json")), repo, changed_files)
         cmake_failure_log = (
             "cmake configure failed; falling back to generic compile commands\n"
             + completed.stdout
@@ -738,6 +769,7 @@ def run_repo_analysis(
     work_root: str | Path | None = None,
     entry_symbols: list[str] | None = None,
     memory_entry_symbols: list[str] | None = None,
+    changed_files: list[str] | None = None,
     build_profile: str | None = None,
     archive: bool = True,
     log_paths: list[str | Path] | None = None,
@@ -855,6 +887,7 @@ def run_repo_analysis(
                 repository_url=identity_url,
                 commit=resolved_commit,
                 build_profile=profile,
+                changed_files=changed_files,
             )
 
             outcome = run_pipeline(

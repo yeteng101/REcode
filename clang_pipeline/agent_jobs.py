@@ -100,6 +100,7 @@ class AnalysisJobManager:
     def submit(self, repository_url: str, *, branch: str | None = None,
                commit: str | None = None, build_profile: str | None = None,
                entry_symbols: list[str] | None = None, memory_entry_symbols: list[str] | None = None,
+               changed_files: list[str] | None = None,
                log_paths: list[str] | None = None,
                optimized_ir: bool = False, idempotency_key: str | None = None) -> dict[str, Any]:
         if self._stop.is_set():
@@ -111,12 +112,15 @@ class AnalysisJobManager:
         for name, value in (("branch", branch), ("commit", commit), ("build_profile", build_profile)):
             if value is not None and not isinstance(value, str):
                 raise JobError(f"{name} must be a string")
-        for name, value in (("entry_symbols", entry_symbols), ("log_paths", log_paths)):
+        for name, value in (("entry_symbols", entry_symbols), ("log_paths", log_paths),
+                            ("changed_files", changed_files)):
             if value is not None and (not isinstance(value, list) or not all(isinstance(item, str) for item in value)):
                 raise JobError(f"{name} must be a list of strings")
         commit = normalize_commit_sha(commit)
         options = dict(branch=branch, commit=commit, build_profile=build_profile,
                        entry_symbols=entry_symbols or [], log_paths=log_paths or [], optimized_ir=bool(optimized_ir))
+        if changed_files:
+            options["changed_files"] = sorted({item.strip() for item in changed_files if item.strip()})
         if memory_entry_symbols is not None:
             if not isinstance(memory_entry_symbols, list) or any(
                 not isinstance(symbol, str) or not symbol.strip() for symbol in memory_entry_symbols
